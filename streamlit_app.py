@@ -657,6 +657,50 @@ def csv_download_bytes(df: pd.DataFrame) -> bytes:
     return df.to_csv(index=False).encode("utf-8-sig")
 
 
+
+def sample_disclosures() -> list[dict[str, Any]]:
+    """画面表示とスコア計算が動くかを確認するためのサンプル。実在企業データではありません。"""
+    now = now_jst().strftime("%Y-%m-%d %H:%M:%S")
+    return [
+        {
+            "source": "sample",
+            "source_id": "sample-1",
+            "pubdate": now,
+            "company_code": "1234",
+            "company_name": "サンプル株式会社A",
+            "title": "中期経営計画における営業体制の強化および営業人員の増員に関するお知らせ",
+            "document_url": "",
+            "xbrl_url": "",
+            "markets_string": "",
+            "raw": {},
+        },
+        {
+            "source": "sample",
+            "source_id": "sample-2",
+            "pubdate": now,
+            "company_code": "5678",
+            "company_name": "サンプル株式会社B",
+            "title": "事業計画及び成長可能性に関する事項：エンタープライズ営業とカスタマーサクセス体制を拡充",
+            "document_url": "",
+            "xbrl_url": "",
+            "markets_string": "",
+            "raw": {},
+        },
+        {
+            "source": "sample",
+            "source_id": "sample-3",
+            "pubdate": now,
+            "company_code": "9012",
+            "company_name": "サンプル株式会社C",
+            "title": "2026年3月期 決算説明資料",
+            "document_url": "",
+            "xbrl_url": "",
+            "markets_string": "",
+            "raw": {},
+        },
+    ]
+
+
 def render_help() -> None:
     with st.expander("ランクの見方と注意点", expanded=False):
         st.markdown(
@@ -682,7 +726,7 @@ def main() -> None:
 
     with st.sidebar:
         st.header("1. 取得条件")
-        mode = st.selectbox("Yanoshin/TDnetの取得対象", ["today", "yesterday", "recent", "日付指定", "期間指定"])
+        mode = st.selectbox("Yanoshin/TDnetの取得対象", ["today", "yesterday", "recent", "日付指定", "期間指定"], index=2)
         today = now_jst().date()
         key = "today"
         if mode == "日付指定":
@@ -694,7 +738,7 @@ def main() -> None:
             key = f"{start_day:%Y%m%d}-{end_day:%Y%m%d}"
         else:
             key = mode
-        limit = st.number_input("取得件数上限", min_value=10, max_value=1000, value=300, step=50)
+        limit = st.number_input("取得件数上限", min_value=10, max_value=1000, value=500, step=50)
         keyword = st.text_input("Yanoshinキーワード絞り込み（空欄で全件）", value="")
         read_pdf = st.checkbox("PDF本文も読む（遅い・最初はOFF推奨）", value=False)
         max_pdf_reads = st.number_input("PDF本文取得の上限件数", min_value=1, max_value=100, value=15, step=1)
@@ -712,11 +756,21 @@ def main() -> None:
     render_help()
 
     st.subheader("A. 適時開示・EDINETを取得してスコア化")
-    col1, col2 = st.columns([1, 2])
+    col1, col_sample, col2 = st.columns([1, 1, 2])
     with col1:
         run = st.button("取得して判定する", type="primary", use_container_width=True)
+    with col_sample:
+        sample_run = st.button("サンプルで表示確認", use_container_width=True)
     with col2:
         uploaded_prev = st.file_uploader("前回保存したCSVをアップロードすると、スコア差分も出します", type=["csv"])
+
+    if sample_run:
+        disclosures = sample_disclosures()
+        st.success("サンプルデータで表示確認しました。これは実在企業データではありません。")
+        st.session_state["last_disclosures"] = pd.DataFrame(disclosures)
+        scores, evidences = score_disclosures(disclosures, read_pdf=False, include_broad_candidates=True)
+        st.session_state["scores"] = scores
+        st.session_state["evidences"] = evidences
 
     if run:
         disclosures: list[dict[str, Any]] = []
@@ -860,7 +914,7 @@ def main() -> None:
                 )
 
     else:
-        st.info("まだスコアがありません。まず「取得して判定する」を押してください。")
+        st.info("まだスコアがありません。まず「取得して判定する」を押してください。表示だけ確認したい場合は「サンプルで表示確認」を押してください。")
 
     if not evidences.empty:
         st.subheader("D. 根拠一覧")
