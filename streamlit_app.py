@@ -52,6 +52,12 @@ SALES_ROLE_TERMS = [
     "account executive",
     "field sales",
     "inside sales",
+    "販売パートナー",
+    "販売代理店",
+    "代理店網",
+    "パートナー網",
+    "リード獲得",
+    "商談",
 ]
 
 EXPANSION_TERMS = [
@@ -71,6 +77,13 @@ EXPANSION_TERMS = [
     "営業所開設",
     "拠点開設",
     "全国展開",
+    "営業力強化",
+    "販売力強化",
+    "顧客基盤拡大",
+    "顧客獲得",
+    "新規顧客",
+    "販路拡大",
+    "チャネル拡大",
 ]
 
 ORG_TERMS = [
@@ -84,6 +97,9 @@ ORG_TERMS = [
     "事業開発",
     "ビジネスデベロップメント",
     "BizDev",
+    "代理店",
+    "パートナー",
+    "チャネル",
 ]
 
 NEGATIVE_TERMS = [
@@ -146,6 +162,10 @@ BROAD_DISCLOSURE_HINTS = [
     "新規事業",
     "資金調達",
     "業績予想",
+    "事業説明",
+    "投資家向け",
+    "IR資料",
+    "決算補足",
 ]
 
 
@@ -382,12 +402,25 @@ def should_read_pdf(title: str) -> bool:
     return text_signal.has_signal
 
 
+def broad_watch_score(title: str) -> tuple[float, str]:
+    """
+    タイトルだけでは営業増員を断定できないが、本文確認対象として気になる資料に
+    ごく小さいスコアを付ける。ユーザーが「何も出ない」と感じないように、
+    取得・判定の入口を可視化するためのDランク候補。
+    """
+    hits = [hint for hint in BROAD_DISCLOSURE_HINTS if hint in title]
+    if not hits:
+        return 0.0, ""
+    return min(12.0, 4.0 + 2.0 * len(hits)), "確認候補: " + ", ".join(hits[:5])
+
+
 def score_disclosures(
     disclosures: list[dict[str, Any]],
     *,
     read_pdf: bool = False,
     max_pdf_reads: int = 15,
     pdf_pages: int = 8,
+    include_broad_candidates: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     grouped: dict[str, dict[str, Any]] = {}
     evidence_rows: list[dict[str, Any]] = []
@@ -415,7 +448,8 @@ def score_disclosures(
 
         signal = analyze_text(full_text)
         direct, nlp, org = score_text_signal(signal)
-        if direct + nlp + org <= 0:
+        broad_score, broad_reason = broad_watch_score(title) if include_broad_candidates else (0.0, "")
+        if direct + nlp + org + broad_score <= 0:
             if progress:
                 progress.progress(min(1.0, (idx + 1) / max(1, len(disclosures))), text="適時開示を判定しています...")
             continue
@@ -432,6 +466,7 @@ def score_disclosures(
                 "direct_score": 0.0,
                 "nlp_score": 0.0,
                 "org_score": 0.0,
+                "watch_score": 0.0,
                 "career_score": 0.0,
                 "hit_count": 0,
                 "latest_pubdate": "",
@@ -445,11 +480,12 @@ def score_disclosures(
         current["direct_score"] = max(float(current["direct_score"]), direct)
         current["nlp_score"] = max(float(current["nlp_score"]), nlp)
         current["org_score"] = max(float(current["org_score"]), org)
+        current["watch_score"] = max(float(current.get("watch_score", 0.0)), broad_score)
         current["hit_count"] = int(current["hit_count"]) + 1
         current["latest_pubdate"] = str(d.get("pubdate") or current["latest_pubdate"])
         current["sources"] = ",".join(sorted(set((current.get("sources") or "").split(",") + [d.get("source", "")]) - {""}))
 
-        evidence_text = signal.snippets[0] if signal.snippets else title
+        evidence_text = signal.snippets[0] if signal.snippets else (broad_reason or title)
         evidence_rows.append(
             {
                 "code": code.replace("NO_CODE_", ""),
@@ -461,6 +497,7 @@ def score_disclosures(
                 "direct_score": direct,
                 "nlp_score": nlp,
                 "org_score": org,
+                "watch_score": broad_score,
                 "role_hits": ", ".join(signal.role_hits),
                 "expansion_hits": ", ".join(signal.expansion_hits),
                 "org_hits": ", ".join(signal.org_hits),
@@ -468,7 +505,7 @@ def score_disclosures(
                 "source": d.get("source"),
             }
         )
-        if not current["main_evidence"] or direct + nlp + org > float(current["direct_score"]) + float(current["nlp_score"]) + float(current["org_score"]):
+        if not current["main_evidence"] or direct + nlp + org + broad_score >= float(current["direct_score"]) + float(current["nlp_score"]) + float(current["org_score"]) + float(current.get("watch_score", 0.0)):
             current["main_evidence"] = evidence_text
             current["main_title"] = title
             current["main_url"] = doc_url
@@ -481,7 +518,7 @@ def score_disclosures(
 
     rows = []
     for row in grouped.values():
-        row["score"] = float(row["direct_score"]) + float(row["nlp_score"]) + float(row["org_score"]) + float(row["career_score"])
+        row["score"] = float(row["direct_score"]) + float(row["nlp_score"]) + float(row["org_score"]) + float(row.get("watch_score", 0.0)) + float(row["career_score"])
         row["rank"] = rank_from_score(float(row["score"]))
         rows.append(row)
     scores = pd.DataFrame(rows)
@@ -549,6 +586,7 @@ def add_career_scores(scores: pd.DataFrame, career_results: pd.DataFrame) -> pd.
         out["direct_score"] = 0.0
         out["nlp_score"] = 0.0
         out["org_score"] = 0.0
+        out["watch_score"] = 0.0
         out["hit_count"] = 0
         out["main_evidence"] = out["career_titles"]
         out["main_title"] = "公式採用ページ"
@@ -577,6 +615,7 @@ def add_career_scores(scores: pd.DataFrame, career_results: pd.DataFrame) -> pd.
                 "direct_score": 0.0,
                 "nlp_score": 0.0,
                 "org_score": 0.0,
+                "watch_score": 0.0,
                 "career_score": float(c.get("career_score") or 0),
                 "hit_count": 0,
                 "latest_pubdate": "",
@@ -586,7 +625,10 @@ def add_career_scores(scores: pd.DataFrame, career_results: pd.DataFrame) -> pd.
                 "sources": "career",
             }
             out = pd.concat([out, pd.DataFrame([new_row])], ignore_index=True)
-    out["score"] = out[["direct_score", "nlp_score", "org_score", "career_score"]].fillna(0).sum(axis=1)
+    for col in ["direct_score", "nlp_score", "org_score", "watch_score", "career_score"]:
+        if col not in out.columns:
+            out[col] = 0.0
+    out["score"] = out[["direct_score", "nlp_score", "org_score", "watch_score", "career_score"]].fillna(0).sum(axis=1)
     out["rank"] = out["score"].map(rank_from_score)
     return out.sort_values(["score", "hit_count"], ascending=[False, False]).reset_index(drop=True)
 
@@ -622,7 +664,7 @@ def render_help() -> None:
 - **A**: 80点以上。営業人員・営業体制拡大の確度が高い候補。
 - **B**: 60〜79点。一次情報を読む価値が高い候補。
 - **C**: 40〜59点。弱いが監視候補。
-- **D**: 40点未満。現時点では低確度。
+- **D**: 40点未満。現時点では低確度。広め判定では「確認候補」として出ることがあります。
 
 このアプリは候補抽出用です。最終判断は、開示PDF、会社IR、採用ページなどの一次情報で確認してください。
 Streamlit無料運用ではサーバー側の保存を前提にしません。結果CSVを保存し、次回アップロードして差分を見る方式です。
@@ -657,6 +699,7 @@ def main() -> None:
         read_pdf = st.checkbox("PDF本文も読む（遅い・最初はOFF推奨）", value=False)
         max_pdf_reads = st.number_input("PDF本文取得の上限件数", min_value=1, max_value=100, value=15, step=1)
         pdf_pages = st.number_input("PDFごとの読むページ数", min_value=1, max_value=30, value=8, step=1)
+        include_broad_candidates = st.checkbox("広めに候補を出す（Dランク含む）", value=True)
 
         st.header("2. 任意：EDINET")
         edinet_date = st.date_input("EDINET提出日", value=today)
@@ -681,6 +724,7 @@ def main() -> None:
             with st.spinner("Yanoshin/TDnetから取得中..."):
                 disclosures.extend(fetch_yanoshin(key=key, limit=int(limit), keyword=keyword.strip()))
             st.success(f"Yanoshin/TDnet: {len(disclosures)}件取得")
+            st.session_state["last_disclosures"] = pd.DataFrame(disclosures)
         except Exception as e:
             st.error(f"Yanoshin/TDnetの取得に失敗しました: {e}")
 
@@ -701,6 +745,7 @@ def main() -> None:
             read_pdf=read_pdf,
             max_pdf_reads=int(max_pdf_reads),
             pdf_pages=int(pdf_pages),
+            include_broad_candidates=include_broad_candidates,
         )
 
         if use_jquants_master:
@@ -760,9 +805,16 @@ def main() -> None:
         except Exception as e:
             st.error(f"前回CSVの読み込みに失敗しました: {e}")
 
+    last_disclosures = st.session_state.get("last_disclosures", pd.DataFrame())
+    if scores.empty and isinstance(last_disclosures, pd.DataFrame) and not last_disclosures.empty:
+        st.warning("開示データは取得できていますが、現在の条件では営業拡大スコア対象がありません。PDF本文をONにするか、左メニューの『広めに候補を出す』をONにしてください。")
+        with st.expander("取得できた開示一覧を確認する", expanded=True):
+            cols = [c for c in ["pubdate", "company_code", "company_name", "title", "document_url"] if c in last_disclosures.columns]
+            st.dataframe(last_disclosures[cols].head(200), use_container_width=True, height=360)
+
     if not scores.empty:
         view_scores = compare_previous(scores, previous) if not previous.empty else scores.copy()
-        rank_filter = st.multiselect("表示ランク", options=["A", "B", "C", "D"], default=["A", "B", "C"])
+        rank_filter = st.multiselect("表示ランク", options=["A", "B", "C", "D"], default=["A", "B", "C", "D"])
         if rank_filter:
             view_scores = view_scores[view_scores["rank"].isin(rank_filter)]
 
@@ -775,6 +827,7 @@ def main() -> None:
             "direct_score",
             "nlp_score",
             "org_score",
+            "watch_score",
             "career_score",
             "hit_count",
             "latest_pubdate",
