@@ -1158,11 +1158,6 @@ def has_caution(text: str) -> str:
     return ", ".join(hits[:5])
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_irbank_connect_disclosures(start_day: date, end_day: date, limit: int = 300) -> list[dict[str, Any]]:
-    """IRBANK Connect MCP用の受け口。Community Cloudでは直接MCPを呼べないため空で返す。"""
-    return []
-
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_irbank_connect_edinet_documents(start_day: date, end_day: date, api_key: str, limit: int = 300) -> list[dict[str, Any]]:
@@ -1502,7 +1497,6 @@ def main() -> None:
         disclosures: list[dict[str, Any]] = []
         edinet_docs: list[dict[str, Any]] = []
         edinet_text_count = 0
-        xbrl_fact_count = 0
         try:
             mcp_tools = st.session_state.get("irbank_mcp_tools", [])
             mcp_connected = False
