@@ -4,6 +4,8 @@ import io
 import json
 import re
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -18,6 +20,7 @@ from pypdf import PdfReader
 JST = ZoneInfo("Asia/Tokyo")
 APP_TITLE = "セールスマンふえるぞう"
 USER_AGENT = "SalesmanFueruzoStreamlit/0.1 contact:replace-with-your-email"
+IRBANK_CONNECT_NOTICE = "IRBANK_MCP_URL を設定すると、IRBANK Connect MCPへ接続して取得します。未設定または接続失敗時はEDINET APIなどを補助的に使います。"
 
 SALES_ROLE_TERMS = [
     "営業人員",
@@ -58,6 +61,8 @@ SALES_ROLE_TERMS = [
     "パートナー網",
     "リード獲得",
     "商談",
+    "営業部",
+    "営業拠点",
 ]
 
 EXPANSION_TERMS = [
@@ -151,6 +156,8 @@ DIRECT_PATTERNS = [
     ),
 ]
 
+CAUTION_TERMS = ["M&A", "買収", "合併", "連結範囲", "子会社化", "株式取得", "事業譲受"]
+
 BROAD_DISCLOSURE_HINTS = [
     "決算説明",
     "説明資料",
@@ -180,6 +187,297 @@ def get_secret(name: str, default: str = "") -> str:
     except Exception:
         return default
 
+
+@dataclass
+class IrbankMcpConfig:
+    url: str
+    auth_type: str
+    token: str
+    transport: str
+    tool_disclosures: str
+    tool_edinet_docs: str
+    tool_edinet_text: str
+    tool_edinet_xbrl: str
+
+
+def get_irbank_mcp_config() -> IrbankMcpConfig:
+    return IrbankMcpConfig(
+        url=get_secret("IRBANK_MCP_URL", "").strip(),
+        auth_type=get_secret("IRBANK_MCP_AUTH_TYPE", "none").strip().lower() or "none",
+        token=get_secret("IRBANK_MCP_TOKEN", "").strip(),
+        transport=get_secret("IRBANK_MCP_TRANSPORT", "http").strip().lower() or "http",
+        tool_disclosures=get_secret("IRBANK_TOOL_DISCLOSURES", "").strip(),
+        tool_edinet_docs=get_secret("IRBANK_TOOL_EDINET_DOCS", "").strip(),
+        tool_edinet_text=get_secret("IRBANK_TOOL_EDINET_TEXT", "").strip(),
+        tool_edinet_xbrl=get_secret("IRBANK_TOOL_EDINET_XBRL", "").strip(),
+    )
+
+
+def mcp_headers(config: IrbankMcpConfig) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    auth_type = config.auth_type
+    if auth_type == "none":
+        return headers
+    if auth_type == "bearer":
+        if not config.token:
+            raise ValueError("IRBANK_MCP_AUTH_TYPE が bearer ですが、IRBANK_MCP_TOKEN が空です。Streamlit Secretsを確認してください。")
+        headers["Authorization"] = f"Bearer {config.token}"
+        return headers
+    if auth_type == "oauth":
+        raise ValueError("このMCPはOAuth専用のため、Streamlitから直接使うには追加実装が必要です。")
+    raise ValueError("IRBANK_MCP_AUTH_TYPE は none / bearer / oauth のいずれかで設定してください。")
+
+
+def mcp_rpc(config: IrbankMcpConfig, method: str, params: dict[str, Any] | None = None, rpc_id: int = 1) -> dict[str, Any]:
+    if not config.url:
+        raise ValueError("Streamlit SecretsにIRBANK_MCP_URLが設定されていません。")
+    if config.transport not in {"http", "streamable_http", "jsonrpc"}:
+        raise ValueError("現在このアプリが直接対応しているIRBANK_MCP_TRANSPORTは http / streamable_http / jsonrpc です。")
+    payload = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+    if params is not None:
+        payload["params"] = params
+    response = requests.post(config.url, headers=mcp_headers(config), json=payload, timeout=60)
+    response.raise_for_status()
+    data = response.json()
+    if "error" in data:
+        msg = data["error"].get("message") if isinstance(data.get("error"), dict) else str(data["error"])
+        raise RuntimeError(msg or f"MCP {method} でエラーが返りました。")
+    return data.get("result", data)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def mcp_initialize_and_list_tools_cached(url: str, auth_type: str, token: str, transport: str) -> list[dict[str, Any]]:
+    config = IrbankMcpConfig(url, auth_type, token, transport, "", "", "", "")
+    try:
+        mcp_rpc(
+            config,
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": APP_TITLE, "version": "0.1"},
+            },
+            rpc_id=1,
+        )
+    except Exception:
+        # Some HTTP JSON-RPC gateways do not require initialize; tools/list below is authoritative.
+        pass
+    result = mcp_rpc(config, "tools/list", rpc_id=2)
+    tools = result.get("tools", result if isinstance(result, list) else [])
+    if not isinstance(tools, list):
+        raise RuntimeError("MCPサーバーには接続できましたが、ツール一覧を取得できません。tools/list の返却形式を確認してください。")
+    return [t for t in tools if isinstance(t, dict)]
+
+
+def list_irbank_mcp_tools(config: IrbankMcpConfig) -> list[dict[str, Any]]:
+    return mcp_initialize_and_list_tools_cached(config.url, config.auth_type, config.token, config.transport)
+
+
+def tool_text(tool: dict[str, Any]) -> str:
+    return " ".join(str(tool.get(k, "")) for k in ["name", "description", "title"]).lower()
+
+
+def auto_detect_tool(tools: list[dict[str, Any]], kind: str, manual: str = "") -> str:
+    names = {str(t.get("name", "")): t for t in tools if t.get("name")}
+    if manual and manual in names:
+        return manual
+    keywords = {
+        "disclosures": ["tdnet", "disclosure", "適時", "開示"],
+        "edinet_docs": ["edinet", "documents", "docs", "書類", "一覧"],
+        "edinet_text": ["edinet", "text", "本文", "content", "html"],
+        "edinet_xbrl": ["edinet", "xbrl", "fact", "facts"],
+    }.get(kind, [])
+    scored: list[tuple[int, str]] = []
+    for t in tools:
+        name = str(t.get("name", ""))
+        text = tool_text(t)
+        score = sum(1 for kw in keywords if kw.lower() in text)
+        if kind == "edinet_docs" and ("text" in text or "xbrl" in text or "fact" in text or "本文" in text):
+            score -= 2
+        if kind == "disclosures" and "edinet" in text:
+            score -= 2
+        if score > 0 and name:
+            scored.append((score, name))
+    if scored:
+        return sorted(scored, reverse=True)[0][1]
+    return manual if manual else ""
+
+
+def tool_choice(label: str, tools: list[dict[str, Any]], detected: str, key: str) -> str:
+    names = [str(t.get("name")) for t in tools if t.get("name")]
+    options = [""] + names
+    index = options.index(detected) if detected in options else 0
+    return st.selectbox(label, options=options, index=index, key=key, format_func=lambda x: "未選択" if not x else x)
+
+
+def mcp_args_from_schema(tool: dict[str, Any], start_day: date | None = None, end_day: date | None = None, limit: int | None = None, doc_id: str = "", url: str = "") -> dict[str, Any]:
+    schema = tool.get("inputSchema") or tool.get("input_schema") or {}
+    props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+    if not props:
+        args: dict[str, Any] = {}
+        if start_day:
+            args.update({"start_date": start_day.isoformat(), "from": start_day.isoformat()})
+        if end_day:
+            args.update({"end_date": end_day.isoformat(), "to": end_day.isoformat()})
+        if limit is not None:
+            args["limit"] = int(limit)
+        if doc_id:
+            args["doc_id"] = doc_id
+            args["docID"] = doc_id
+        if url:
+            args["url"] = url
+        return args
+    args = {}
+    for name in props:
+        n = str(name).lower()
+        if doc_id and n in {"doc_id", "docid", "document_id", "documentid"}:
+            args[name] = doc_id
+        elif url and "url" in n:
+            args[name] = url
+        elif start_day and ("start" in n or "from" in n or n in {"date", "target_date"}):
+            args[name] = start_day.isoformat()
+        elif end_day and ("end" in n or "to" in n):
+            args[name] = end_day.isoformat()
+        elif limit is not None and ("limit" in n or "max" in n or "count" in n):
+            args[name] = int(limit)
+    return args
+
+
+def call_irbank_mcp_tool(config: IrbankMcpConfig, tool_name: str, arguments: dict[str, Any]) -> Any:
+    if not tool_name:
+        raise ValueError("IRBANK MCPのツールが未選択です。画面のプルダウンでツールを選択してください。")
+    return mcp_rpc(config, "tools/call", {"name": tool_name, "arguments": arguments}, rpc_id=3)
+
+
+def parse_mcp_payload(payload: Any) -> Any:
+    if isinstance(payload, dict) and "content" in payload:
+        content = payload.get("content")
+        if isinstance(content, list):
+            values = []
+            for item in content:
+                if not isinstance(item, dict):
+                    values.append(item)
+                    continue
+                if "json" in item:
+                    values.append(item["json"])
+                elif "text" in item:
+                    txt = item.get("text") or ""
+                    try:
+                        values.append(json.loads(txt))
+                    except Exception:
+                        values.append(txt)
+            if len(values) == 1:
+                return values[0]
+            return values
+    if isinstance(payload, dict) and "structuredContent" in payload:
+        return payload["structuredContent"]
+    if isinstance(payload, str):
+        try:
+            return json.loads(payload)
+        except Exception:
+            return payload
+    return payload
+
+
+def flatten_records(data: Any) -> list[dict[str, Any]]:
+    data = parse_mcp_payload(data)
+    if isinstance(data, dict):
+        for key in ["items", "results", "documents", "disclosures", "data", "rows"]:
+            if isinstance(data.get(key), list):
+                return [r for r in data[key] if isinstance(r, dict)]
+        return [data]
+    if isinstance(data, list):
+        rows: list[dict[str, Any]] = []
+        for item in data:
+            parsed = parse_mcp_payload(item)
+            if isinstance(parsed, list):
+                rows.extend([r for r in parsed if isinstance(r, dict)])
+            elif isinstance(parsed, dict):
+                rows.append(parsed)
+        return rows
+    return []
+
+
+def first_value(row: dict[str, Any], keys: list[str]) -> Any:
+    lower_map = {str(k).lower(): v for k, v in row.items()}
+    for key in keys:
+        if key in row and row[key] not in [None, ""]:
+            return row[key]
+        v = lower_map.get(key.lower())
+        if v not in [None, ""]:
+            return v
+    return ""
+
+
+def normalize_mcp_disclosures(payload: Any) -> list[dict[str, Any]]:
+    rows = []
+    for r in flatten_records(payload):
+        rows.append({
+            "source": "irbank_mcp_disclosure",
+            "source_id": str(first_value(r, ["id", "source_id", "disclosure_id", "document_id"])),
+            "pubdate": first_value(r, ["date", "pubdate", "published_at", "datetime", "time"]),
+            "company_code": normalize_code(first_value(r, ["code", "company_code", "secCode", "security_code"])),
+            "company_name": first_value(r, ["company_name", "company", "filerName", "name"]),
+            "title": first_value(r, ["title", "subject", "document_type", "category"]),
+            "document_url": first_value(r, ["url", "pdf_url", "document_url", "link"]),
+            "xbrl_url": first_value(r, ["xbrl_url", "url_xbrl"]),
+            "markets_string": first_value(r, ["market", "markets_string", "exchange"]),
+            "category": first_value(r, ["category", "type"]),
+            "raw": r,
+        })
+    return rows
+
+
+def normalize_mcp_edinet_docs(payload: Any) -> list[dict[str, Any]]:
+    rows = []
+    for r in flatten_records(payload):
+        doc_id = str(first_value(r, ["doc_id", "docID", "docId", "document_id", "id"]))
+        rows.append({
+            "source": "irbank_mcp_edinet_docs",
+            "source_id": doc_id,
+            "doc_id": doc_id,
+            "pubdate": first_value(r, ["submit_date", "submitDateTime", "date", "pubdate"]),
+            "company_code": normalize_code(first_value(r, ["code", "company_code", "secCode", "security_code"])),
+            "company_name": first_value(r, ["company_name", "filerName", "filer", "name"]),
+            "title": first_value(r, ["document_type", "docDescription", "title", "description"]),
+            "document_url": first_value(r, ["url", "document_url", "pdf_url"]),
+            "xbrl_url": first_value(r, ["xbrl_url", "url_xbrl"]),
+            "markets_string": "",
+            "raw": r,
+        })
+    return rows
+
+
+def normalize_mcp_text(payload: Any) -> str:
+    data = parse_mcp_payload(payload)
+    if isinstance(data, str):
+        return normalize_text(data)
+    if isinstance(data, dict):
+        return normalize_text(str(first_value(data, ["text", "body", "content", "document_text", "html"])))
+    if isinstance(data, list):
+        return normalize_text("\n".join(str(x) for x in data))
+    return ""
+
+
+def normalize_mcp_xbrl_facts(payload: Any, doc_id: str) -> list[dict[str, Any]]:
+    facts = []
+    for r in flatten_records(payload):
+        element = str(first_value(r, ["element_name", "element", "name", "concept", "qname"]))
+        label = str(first_value(r, ["label_ja", "label", "ja_label", "name_ja"] ))
+        text = element + " " + label
+        if not any(h.lower() in text.lower() for h in XBRL_EMPLOYEE_HINTS):
+            continue
+        facts.append({
+            "source_id": doc_id,
+            "element_name": element,
+            "label_ja": label,
+            "context": first_value(r, ["context", "contextRef", "context_ref"]),
+            "period": first_value(r, ["period", "instant", "endDate", "end_date"]),
+            "value": first_value(r, ["value", "amount", "numeric_value"]),
+            "unit": first_value(r, ["unit", "unitRef", "unit_ref"]),
+            "decimals": first_value(r, ["decimals"]),
+        })
+    return facts
 
 def normalize_code(code: Any) -> str:
     if code is None:
@@ -464,9 +762,10 @@ def score_disclosures(
                 "score": 0.0,
                 "rank": "D",
                 "direct_score": 0.0,
-                "nlp_score": 0.0,
+                "edinet_text_score": 0.0,
                 "org_score": 0.0,
                 "watch_score": 0.0,
+                "xbrl_employee_score": 0.0,
                 "career_score": 0.0,
                 "hit_count": 0,
                 "latest_pubdate": "",
@@ -478,7 +777,7 @@ def score_disclosures(
         )
         current["company_name"] = current["company_name"] or company_name
         current["direct_score"] = max(float(current["direct_score"]), direct)
-        current["nlp_score"] = max(float(current["nlp_score"]), nlp)
+        current["edinet_text_score"] = max(float(current["edinet_text_score"]), nlp)
         current["org_score"] = max(float(current["org_score"]), org)
         current["watch_score"] = max(float(current.get("watch_score", 0.0)), broad_score)
         current["hit_count"] = int(current["hit_count"]) + 1
@@ -495,7 +794,7 @@ def score_disclosures(
                 "evidence": evidence_text,
                 "url": doc_url,
                 "direct_score": direct,
-                "nlp_score": nlp,
+                "edinet_text_score": nlp,
                 "org_score": org,
                 "watch_score": broad_score,
                 "role_hits": ", ".join(signal.role_hits),
@@ -505,7 +804,7 @@ def score_disclosures(
                 "source": d.get("source"),
             }
         )
-        if not current["main_evidence"] or direct + nlp + org + broad_score >= float(current["direct_score"]) + float(current["nlp_score"]) + float(current["org_score"]) + float(current.get("watch_score", 0.0)):
+        if not current["main_evidence"] or direct + nlp + org + broad_score >= float(current["direct_score"]) + float(current["edinet_text_score"]) + float(current["org_score"]) + float(current.get("watch_score", 0.0)):
             current["main_evidence"] = evidence_text
             current["main_title"] = title
             current["main_url"] = doc_url
@@ -518,7 +817,7 @@ def score_disclosures(
 
     rows = []
     for row in grouped.values():
-        row["score"] = float(row["direct_score"]) + float(row["nlp_score"]) + float(row["org_score"]) + float(row.get("watch_score", 0.0)) + float(row["career_score"])
+        row["score"] = float(row["direct_score"]) + float(row["edinet_text_score"]) + float(row.get("xbrl_employee_score", 0.0)) + float(row["org_score"]) + float(row.get("watch_score", 0.0)) + float(row["career_score"])
         row["rank"] = rank_from_score(float(row["score"]))
         rows.append(row)
     scores = pd.DataFrame(rows)
@@ -584,9 +883,10 @@ def add_career_scores(scores: pd.DataFrame, career_results: pd.DataFrame) -> pd.
         out = career_results.copy()
         out["company_name"] = ""
         out["direct_score"] = 0.0
-        out["nlp_score"] = 0.0
+        out["edinet_text_score"] = 0.0
         out["org_score"] = 0.0
         out["watch_score"] = 0.0
+        out["xbrl_employee_score"] = 0.0
         out["hit_count"] = 0
         out["main_evidence"] = out["career_titles"]
         out["main_title"] = "公式採用ページ"
@@ -613,9 +913,10 @@ def add_career_scores(scores: pd.DataFrame, career_results: pd.DataFrame) -> pd.
                 "code": code,
                 "company_name": "",
                 "direct_score": 0.0,
-                "nlp_score": 0.0,
+                "edinet_text_score": 0.0,
                 "org_score": 0.0,
                 "watch_score": 0.0,
+                "xbrl_employee_score": 0.0,
                 "career_score": float(c.get("career_score") or 0),
                 "hit_count": 0,
                 "latest_pubdate": "",
@@ -625,10 +926,10 @@ def add_career_scores(scores: pd.DataFrame, career_results: pd.DataFrame) -> pd.
                 "sources": "career",
             }
             out = pd.concat([out, pd.DataFrame([new_row])], ignore_index=True)
-    for col in ["direct_score", "nlp_score", "org_score", "watch_score", "career_score"]:
+    for col in ["direct_score", "edinet_text_score", "xbrl_employee_score", "org_score", "watch_score", "career_score"]:
         if col not in out.columns:
             out[col] = 0.0
-    out["score"] = out[["direct_score", "nlp_score", "org_score", "watch_score", "career_score"]].fillna(0).sum(axis=1)
+    out["score"] = out[["direct_score", "edinet_text_score", "xbrl_employee_score", "org_score", "watch_score", "career_score"]].fillna(0).sum(axis=1)
     out["rank"] = out["score"].map(rank_from_score)
     return out.sort_values(["score", "hit_count"], ascending=[False, False]).reset_index(drop=True)
 
@@ -657,6 +958,163 @@ def csv_download_bytes(df: pd.DataFrame) -> bytes:
     return df.to_csv(index=False).encode("utf-8-sig")
 
 
+
+def clamp_to_yesterday(d: date) -> date:
+    yesterday = now_jst().date() - timedelta(days=1)
+    return min(d, yesterday)
+
+
+def date_range_days(start: date, end: date) -> list[date]:
+    start = clamp_to_yesterday(start)
+    end = clamp_to_yesterday(end)
+    if end < start:
+        start = end
+    return [start + timedelta(days=i) for i in range((end - start).days + 1)]
+
+
+def resolve_target_dates(mode: str, start_day: date | None = None, end_day: date | None = None) -> tuple[date, date, str]:
+    today = now_jst().date()
+    yesterday = today - timedelta(days=1)
+    if mode == "最新反映日":
+        return yesterday, yesterday, "最新反映日（IRBANK適時開示は翌日反映想定）"
+    if mode == "前日":
+        return yesterday, yesterday, "前日"
+    if mode == "期間指定":
+        s = start_day or yesterday
+        e = clamp_to_yesterday(end_day or yesterday)
+        return min(s, e), e, "期間指定"
+    d = clamp_to_yesterday(start_day or yesterday)
+    return d, d, "日付指定"
+
+
+def has_caution(text: str) -> str:
+    hits = [t for t in CAUTION_TERMS if t.lower() in (text or "").lower()]
+    return ", ".join(hits[:5])
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_irbank_connect_disclosures(start_day: date, end_day: date, limit: int = 300) -> list[dict[str, Any]]:
+    """IRBANK Connect MCP用の受け口。Community Cloudでは直接MCPを呼べないため空で返す。"""
+    return []
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_irbank_connect_edinet_documents(start_day: date, end_day: date, api_key: str, limit: int = 300) -> list[dict[str, Any]]:
+    """IRBANK Connect MCPがない環境ではEDINET APIを書類一覧の補助取得に使う。"""
+    rows: list[dict[str, Any]] = []
+    for d in date_range_days(start_day, end_day):
+        if len(rows) >= limit:
+            break
+        rows.extend(fetch_edinet_documents(d, api_key)[: max(0, limit - len(rows))])
+    return rows[:limit]
+
+
+def edinet_document_bytes(doc_id: str, api_key: str, doc_type: int = 1) -> bytes:
+    url = f"https://api.edinet-fsa.go.jp/api/v2/documents/{doc_id}"
+    params = {"type": doc_type, "Subscription-Key": api_key}
+    headers = {"User-Agent": get_secret("CRAWL_USER_AGENT", USER_AGENT)}
+    response = requests.get(url, params=params, timeout=60, headers=headers)
+    response.raise_for_status()
+    return response.content
+
+
+def text_from_edinet_zip(content: bytes, max_chars: int = 120_000) -> str:
+    texts: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        names = [n for n in zf.namelist() if n.lower().endswith((".htm", ".html", ".txt", ".xhtml"))]
+        for name in names[:20]:
+            data = zf.read(name)
+            soup = BeautifulSoup(data, "html.parser")
+            for tag in soup(["script", "style"]):
+                tag.extract()
+            t = normalize_text(soup.get_text("\n"))
+            if t:
+                texts.append(t)
+            if sum(len(x) for x in texts) >= max_chars:
+                break
+    return "\n".join(texts)[:max_chars]
+
+
+XBRL_EMPLOYEE_HINTS = ["従業員", "社員", "平均年間給与", "平均年齢", "平均勤続", "臨時雇用", "Employee", "Employees", "AverageAnnualSalary", "AverageAge", "AverageLengthOfService"]
+
+
+def parse_contexts(root: ET.Element) -> dict[str, str]:
+    contexts: dict[str, str] = {}
+    for ctx in root.iter():
+        if ctx.tag.split('}')[-1] != 'context':
+            continue
+        cid = ctx.attrib.get('id', '')
+        parts = []
+        for child in ctx.iter():
+            local = child.tag.split('}')[-1]
+            if local in {"instant", "startDate", "endDate", "identifier"} and child.text:
+                parts.append(f"{local}:{child.text}")
+        if cid:
+            contexts[cid] = "; ".join(parts)
+    return contexts
+
+
+def facts_from_edinet_zip(content: bytes, doc_id: str, max_facts: int = 500) -> list[dict[str, Any]]:
+    facts: list[dict[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        xbrls = [n for n in zf.namelist() if n.lower().endswith((".xbrl", ".xml"))]
+        label_map: dict[str, str] = {}
+        for name in [n for n in zf.namelist() if "label" in n.lower() and n.lower().endswith(".xml")][:20]:
+            try:
+                txt = zf.read(name).decode("utf-8", errors="ignore")
+                for m in re.finditer(r'<label[^>]*(?:xlink:label|label)="([^"]+)"[^>]*>(.*?)</', txt, re.S):
+                    label_map[m.group(1)] = BeautifulSoup(m.group(2), "html.parser").get_text(" ")
+            except Exception:
+                continue
+        for name in xbrls[:10]:
+            try:
+                root = ET.fromstring(zf.read(name))
+            except Exception:
+                continue
+            contexts = parse_contexts(root)
+            for el in root.iter():
+                if len(facts) >= max_facts:
+                    return facts
+                val = (el.text or "").strip()
+                if not val or len(val) > 80:
+                    continue
+                elem = el.tag.split('}')[-1]
+                hay = elem + " " + label_map.get(elem, "")
+                if not any(h.lower() in hay.lower() for h in XBRL_EMPLOYEE_HINTS):
+                    continue
+                ctx = el.attrib.get("contextRef", "")
+                facts.append({
+                    "source_id": doc_id,
+                    "element_name": elem,
+                    "label_ja": label_map.get(elem, ""),
+                    "context": ctx,
+                    "period": contexts.get(ctx, ""),
+                    "value": val,
+                    "unit": el.attrib.get("unitRef", ""),
+                    "decimals": el.attrib.get("decimals", ""),
+                })
+    return facts
+
+
+def score_xbrl_facts(facts: list[dict[str, Any]]) -> dict[str, Any]:
+    nums = []
+    for f in facts:
+        text = f.get("element_name", "") + f.get("label_ja", "")
+        if "従業" in text or "Employee" in text:
+            try:
+                nums.append(float(str(f.get("value", "")).replace(',', '')))
+            except Exception:
+                pass
+    delta = nums[0] - nums[-1] if len(nums) >= 2 else 0.0
+    yoy = (delta / nums[-1] * 100.0) if len(nums) >= 2 and nums[-1] else 0.0
+    score = 0.0
+    if delta >= 100 or yoy >= 20:
+        score = 18.0
+    elif delta >= 30 or yoy >= 10:
+        score = 10.0
+    elif delta > 0:
+        score = 4.0
+    return {"xbrl_employee_score": score, "employee_delta": delta, "employee_yoy": yoy}
 
 def sample_disclosures() -> list[dict[str, Any]]:
     """画面表示とスコア計算が動くかを確認するためのサンプル。実在企業データではありません。"""
@@ -719,43 +1177,91 @@ Streamlit無料運用ではサーバー側の保存を前提にしません。�
 def main() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="🐘", layout="wide")
     st.title(f"🐘 {APP_TITLE}")
-    st.caption(f"営業人員・営業体制の急拡大シグナルを無料API中心でチェックします。表示時刻: {now_jst():%Y-%m-%d %H:%M:%S JST}")
+    st.caption(f"JST現在時刻: {now_jst():%Y-%m-%d %H:%M:%S JST} / データソース: IRBANK Connect")
 
     edinet_api_key = get_secret("EDINET_API_KEY", "")
     jquants_api_key = get_secret("JQUANTS_API_KEY", "")
+    irbank_config = get_irbank_mcp_config()
+    if not irbank_config.url:
+        st.info("IRBANK Connect: 未設定（Streamlit SecretsにIRBANK_MCP_URLが設定されていません）")
+    elif st.session_state.get("irbank_mcp_connected"):
+        st.success("IRBANK Connect: 接続済み")
+    elif st.session_state.get("irbank_mcp_failed"):
+        st.error("IRBANK Connect: 接続失敗")
+    else:
+        st.warning("IRBANK Connect: 未接続。下の接続テストを押すと tools/list を確認できます。")
+    st.caption(IRBANK_CONNECT_NOTICE)
+
+    with st.expander("IRBANK MCP接続テスト", expanded=not bool(st.session_state.get("irbank_mcp_connected"))):
+        st.write("Streamlit Secrets の IRBANK_MCP_URL / 認証設定を使って、MCPサーバーの tools/list を取得します。")
+        if st.button("IRBANK MCP接続テスト", use_container_width=True):
+            try:
+                if not irbank_config.url:
+                    raise ValueError("Streamlit SecretsにIRBANK_MCP_URLが設定されていません。")
+                tools = list_irbank_mcp_tools(irbank_config)
+                st.session_state["irbank_mcp_tools"] = tools
+                st.session_state["irbank_mcp_connected"] = True
+                st.session_state["irbank_mcp_failed"] = False
+                st.success("IRBANK Connect: 接続済み")
+                st.dataframe(pd.DataFrame([{"name": t.get("name"), "description": t.get("description"), "inputSchema": json.dumps(t.get("inputSchema", {}), ensure_ascii=False)} for t in tools]), use_container_width=True)
+            except Exception as e:
+                st.session_state["irbank_mcp_connected"] = False
+                st.session_state["irbank_mcp_failed"] = True
+                st.error("IRBANK Connect: 接続失敗")
+                st.warning(f"初心者向けヒント: Streamlit SecretsのIRBANK_MCP_URL、IRBANK_MCP_AUTH_TYPE、IRBANK_MCP_TOKENを確認してください。詳細: {e}")
+
+    today = now_jst().date()
+    yesterday = today - timedelta(days=1)
 
     with st.sidebar:
-        st.header("1. 取得条件")
-        mode = st.selectbox("Yanoshin/TDnetの取得対象", ["today", "yesterday", "recent", "日付指定", "期間指定"], index=2)
-        today = now_jst().date()
-        key = "today"
-        if mode == "日付指定":
-            one_day = st.date_input("日付", value=today)
-            key = f"{one_day:%Y%m%d}"
-        elif mode == "期間指定":
-            start_day = st.date_input("開始日", value=today - timedelta(days=7))
-            end_day = st.date_input("終了日", value=today)
-            key = f"{start_day:%Y%m%d}-{end_day:%Y%m%d}"
+        st.header("対象日")
+        target_mode = st.selectbox("対象日", ["最新反映日", "前日", "日付指定", "期間指定"], index=0)
+        if target_mode == "期間指定":
+            start_in = st.date_input("開始日", value=yesterday - timedelta(days=7))
+            end_in = st.date_input("終了日", value=yesterday)
         else:
-            key = mode
-        limit = st.number_input("取得件数上限", min_value=10, max_value=1000, value=500, step=50)
-        keyword = st.text_input("Yanoshinキーワード絞り込み（空欄で全件）", value="")
-        read_pdf = st.checkbox("PDF本文も読む（遅い・最初はOFF推奨）", value=False)
-        max_pdf_reads = st.number_input("PDF本文取得の上限件数", min_value=1, max_value=100, value=15, step=1)
+            start_in = st.date_input("日付", value=yesterday) if target_mode == "日付指定" else yesterday
+            end_in = start_in
+        start_day, end_day, target_label = resolve_target_dates(target_mode, start_in, end_in)
+        if end_in >= today if isinstance(end_in, date) else False:
+            st.info(f"終了日が今日以降のため、{yesterday:%Y-%m-%d} に丸めました。")
+
+        st.header("取得メニュー")
+        get_disclosures = st.checkbox("適時開示を取得", value=True)
+        get_edinet = st.checkbox("EDINETを取得", value=True)
+        read_edinet_text = st.checkbox("EDINET本文を読む", value=True)
+        read_edinet_xbrl = st.checkbox("EDINET XBRLを読む", value=True)
+        read_pdf = st.checkbox("PDF本文を読む", value=False)
+        use_jquants_master = st.checkbox("J-Quants銘柄名補正", value=False)
+        use_career = st.checkbox("公式採用ページ", value=True)
+        legacy_yanoshin = st.checkbox("旧データソース（Yanoshin/TDnet）を補助的に使う", value=False)
+
+        st.header("上限（過剰アクセス防止）")
+        limit = st.number_input("取得件数上限", min_value=10, max_value=1000, value=300, step=50)
+        max_text_reads = st.number_input("本文取得上限", min_value=0, max_value=100, value=20, step=1)
+        max_xbrl_reads = st.number_input("XBRL取得上限", min_value=0, max_value=100, value=20, step=1)
+        max_pdf_reads = st.number_input("PDF本文取得上限", min_value=0, max_value=100, value=10, step=1)
         pdf_pages = st.number_input("PDFごとの読むページ数", min_value=1, max_value=30, value=8, step=1)
         include_broad_candidates = st.checkbox("広めに候補を出す（Dランク含む）", value=True)
-
-        st.header("2. 任意：EDINET")
-        edinet_date = st.date_input("EDINET提出日", value=today)
-        use_edinet = st.checkbox("EDINET書類一覧も見る", value=False)
-
-        st.header("3. 任意：J-Quants")
-        use_jquants_master = st.checkbox("J-Quants銘柄名で補正", value=False)
         jquants_date = st.text_input("J-Quants date（空欄可 / 例 20260430）", value="")
 
-    render_help()
+        st.header("IRBANK MCPツール選択")
+        tools = st.session_state.get("irbank_mcp_tools", [])
+        if irbank_config.url and not tools:
+            st.caption("接続テスト後、または取得実行時に tools/list の結果から選択できます。")
+        detected_disclosures = auto_detect_tool(tools, "disclosures", irbank_config.tool_disclosures)
+        detected_edinet_docs = auto_detect_tool(tools, "edinet_docs", irbank_config.tool_edinet_docs)
+        detected_edinet_text = auto_detect_tool(tools, "edinet_text", irbank_config.tool_edinet_text)
+        detected_edinet_xbrl = auto_detect_tool(tools, "edinet_xbrl", irbank_config.tool_edinet_xbrl)
+        selected_tool_disclosures = tool_choice("適時開示一覧ツール", tools, detected_disclosures, "tool_disclosures") if tools else irbank_config.tool_disclosures
+        selected_tool_edinet_docs = tool_choice("EDINET書類一覧ツール", tools, detected_edinet_docs, "tool_edinet_docs") if tools else irbank_config.tool_edinet_docs
+        selected_tool_edinet_text = tool_choice("EDINET本文取得ツール", tools, detected_edinet_text, "tool_edinet_text") if tools else irbank_config.tool_edinet_text
+        selected_tool_edinet_xbrl = tool_choice("EDINET XBRL facts取得ツール", tools, detected_edinet_xbrl, "tool_edinet_xbrl") if tools else irbank_config.tool_edinet_xbrl
 
-    st.subheader("A. 適時開示・EDINETを取得してスコア化")
+    render_help()
+    st.info(f"対象期間: {start_day:%Y-%m-%d} 〜 {end_day:%Y-%m-%d}（{target_label}）。適時開示は当日分を取得しません。")
+
+    st.subheader("スコアと根拠の一覧")
     col1, col_sample, col2 = st.columns([1, 1, 2])
     with col1:
         run = st.button("取得して判定する", type="primary", use_container_width=True)
@@ -764,171 +1270,256 @@ def main() -> None:
     with col2:
         uploaded_prev = st.file_uploader("前回保存したCSVをアップロードすると、スコア差分も出します", type=["csv"])
 
+    diagnostics = {
+        "IRBANK MCP接続状態": "接続済み" if st.session_state.get("irbank_mcp_connected") else ("未設定" if not irbank_config.url else "未接続"),
+        "MCP tools/list取得件数": len(st.session_state.get("irbank_mcp_tools", [])),
+        "適時開示取得件数": 0,
+        "EDINET書類取得件数": 0,
+        "EDINET本文取得件数": 0,
+        "XBRL facts取得件数": 0,
+        "スコア対象件数": 0,
+    }
+
     if sample_run:
         disclosures = sample_disclosures()
-        st.success("サンプルデータで表示確認しました。これは実在企業データではありません。")
-        st.session_state["last_disclosures"] = pd.DataFrame(disclosures)
         scores, evidences = score_disclosures(disclosures, read_pdf=False, include_broad_candidates=True)
-        st.session_state["scores"] = scores
-        st.session_state["evidences"] = evidences
+        st.session_state.update({"scores": scores, "evidences": evidences, "last_disclosures": pd.DataFrame(disclosures), "diagnostics": {**diagnostics, "適時開示取得件数": len(disclosures), "スコア対象件数": len(scores)}})
+        st.success("サンプルデータで表示確認しました。これは実在企業データではありません。")
 
     if run:
         disclosures: list[dict[str, Any]] = []
+        edinet_docs: list[dict[str, Any]] = []
+        edinet_text_count = 0
+        xbrl_fact_count = 0
         try:
-            with st.spinner("Yanoshin/TDnetから取得中..."):
-                disclosures.extend(fetch_yanoshin(key=key, limit=int(limit), keyword=keyword.strip()))
-            st.success(f"Yanoshin/TDnet: {len(disclosures)}件取得")
-            st.session_state["last_disclosures"] = pd.DataFrame(disclosures)
-        except Exception as e:
-            st.error(f"Yanoshin/TDnetの取得に失敗しました: {e}")
-
-        if use_edinet:
-            if not edinet_api_key:
-                st.warning("EDINET_API_KEY が Streamlit Secrets に未設定です。EDINETはスキップしました。")
-            else:
+            mcp_tools = st.session_state.get("irbank_mcp_tools", [])
+            mcp_connected = False
+            if irbank_config.url:
                 try:
-                    with st.spinner("EDINET書類一覧を取得中..."):
-                        edinet_docs = fetch_edinet_documents(edinet_date, edinet_api_key)
+                    if not mcp_tools:
+                        with st.spinner("IRBANK MCP tools/list を取得中..."):
+                            mcp_tools = list_irbank_mcp_tools(irbank_config)
+                        st.session_state["irbank_mcp_tools"] = mcp_tools
+                    st.session_state["irbank_mcp_connected"] = True
+                    st.session_state["irbank_mcp_failed"] = False
+                    mcp_connected = True
+                    diagnostics["IRBANK MCP接続状態"] = "接続済み"
+                    diagnostics["MCP tools/list取得件数"] = len(mcp_tools)
+                except Exception as e:
+                    st.session_state["irbank_mcp_connected"] = False
+                    st.session_state["irbank_mcp_failed"] = True
+                    diagnostics["IRBANK MCP接続状態"] = "接続失敗"
+                    st.error(f"IRBANK Connect: 接続失敗。Streamlit Secretsの設定を確認してください。詳細: {e}")
+            tools_by_name = {str(t.get("name")): t for t in mcp_tools if t.get("name")}
+            disclosure_tool = selected_tool_disclosures or auto_detect_tool(mcp_tools, "disclosures", irbank_config.tool_disclosures)
+            edinet_docs_tool = selected_tool_edinet_docs or auto_detect_tool(mcp_tools, "edinet_docs", irbank_config.tool_edinet_docs)
+            edinet_text_tool = selected_tool_edinet_text or auto_detect_tool(mcp_tools, "edinet_text", irbank_config.tool_edinet_text)
+            edinet_xbrl_tool = selected_tool_edinet_xbrl or auto_detect_tool(mcp_tools, "edinet_xbrl", irbank_config.tool_edinet_xbrl)
+
+            if get_disclosures:
+                if mcp_connected and disclosure_tool:
+                    with st.spinner("IRBANK Connectから適時開示を取得中..."):
+                        args = mcp_args_from_schema(tools_by_name.get(disclosure_tool, {}), start_day, end_day, int(limit))
+                        irbank_rows = normalize_mcp_disclosures(call_irbank_mcp_tool(irbank_config, disclosure_tool, args))
+                    disclosures.extend(irbank_rows)
+                    diagnostics["適時開示取得件数"] = len(irbank_rows)
+                    st.success(f"IRBANK Connect 適時開示: {len(irbank_rows)}件取得")
+                elif mcp_connected:
+                    st.warning("適時開示ツールが自動判定できません。画面のプルダウンで選択してください。")
+                else:
+                    st.warning("IRBANK Connectに接続していないため、IRBANKから適時開示を取得済みとは表示しません。")
+            if legacy_yanoshin:
+                key = f"{start_day:%Y%m%d}" if start_day == end_day else f"{start_day:%Y%m%d}-{end_day:%Y%m%d}"
+                with st.spinner("旧データソース（Yanoshin/TDnet）から補助取得中..."):
+                    disclosures.extend(fetch_yanoshin(key=key, limit=int(limit)))
+                diagnostics["適時開示取得件数"] = len(disclosures)
+            if get_edinet:
+                if mcp_connected and edinet_docs_tool:
+                    with st.spinner("IRBANK ConnectからEDINET書類一覧を取得中..."):
+                        args = mcp_args_from_schema(tools_by_name.get(edinet_docs_tool, {}), start_day, end_day, int(limit))
+                        edinet_docs = normalize_mcp_edinet_docs(call_irbank_mcp_tool(irbank_config, edinet_docs_tool, args))
+                    diagnostics["EDINET書類取得件数"] = len(edinet_docs)
                     disclosures.extend(edinet_docs)
-                    st.success(f"EDINET: {len(edinet_docs)}件取得")
-                except Exception as e:
-                    st.error(f"EDINETの取得に失敗しました: {e}")
+                    st.success(f"IRBANK Connect EDINET書類: {len(edinet_docs)}件取得")
+                elif mcp_connected:
+                    st.warning("EDINET書類一覧ツールが自動判定できません。画面のプルダウンで選択してください。")
+                elif edinet_api_key:
+                    with st.spinner("補助ソースのEDINET APIから書類一覧を取得中..."):
+                        edinet_docs = fetch_irbank_connect_edinet_documents(start_day, end_day, edinet_api_key, int(limit))
+                    diagnostics["EDINET書類取得件数"] = len(edinet_docs)
+                    disclosures.extend(edinet_docs)
+                    st.info(f"補助ソース EDINET API: {len(edinet_docs)}件取得")
+                else:
+                    st.warning("EDINET_API_KEY が未設定で、IRBANK MCPにも接続できていないため、EDINETはスキップしました。")
+            xbrl_rows: list[dict[str, Any]] = []
+            if edinet_docs and (read_edinet_text or read_edinet_xbrl):
+                progress = st.progress(0, text="EDINET本文/XBRLを解析中...")
+                for idx, doc in enumerate(edinet_docs[: max(int(max_text_reads), int(max_xbrl_reads))]):
+                    doc_id = str(doc.get("doc_id") or doc.get("source_id") or "")
+                    doc_url = str(doc.get("document_url") or "")
+                    if not doc_id and not doc_url:
+                        continue
+                    try:
+                        if mcp_connected:
+                            if read_edinet_text and idx < int(max_text_reads):
+                                if not edinet_text_tool:
+                                    st.warning("EDINET本文取得ツールが自動判定できません。画面のプルダウンで選択してください。")
+                                else:
+                                    args = mcp_args_from_schema(tools_by_name.get(edinet_text_tool, {}), doc_id=doc_id, url=doc_url)
+                                    text = normalize_mcp_text(call_irbank_mcp_tool(irbank_config, edinet_text_tool, args))
+                                    if text:
+                                        edinet_text_count += 1
+                                        doc["title"] = str(doc.get("title") or "") + "\n" + text
+                                        doc["source"] = "irbank_mcp_edinet_text"
+                            if read_edinet_xbrl and idx < int(max_xbrl_reads):
+                                if not edinet_xbrl_tool:
+                                    st.warning("EDINET XBRL facts取得ツールが自動判定できません。画面のプルダウンで選択してください。")
+                                else:
+                                    args = mcp_args_from_schema(tools_by_name.get(edinet_xbrl_tool, {}), doc_id=doc_id, url=doc_url)
+                                    facts = normalize_mcp_xbrl_facts(call_irbank_mcp_tool(irbank_config, edinet_xbrl_tool, args), doc_id)
+                                    xbrl_rows.extend(facts)
+                                    doc.update(score_xbrl_facts(facts))
+                                    doc["xbrl_source"] = "irbank_mcp_xbrl"
+                        elif edinet_api_key:
+                            content = edinet_document_bytes(doc_id, edinet_api_key, doc_type=1)
+                            if read_edinet_text and idx < int(max_text_reads):
+                                text = text_from_edinet_zip(content)
+                                if text:
+                                    edinet_text_count += 1
+                                    doc["title"] = str(doc.get("title") or "") + "\n" + text
+                                    doc["document_url"] = f"https://disclosure2.edinet-fsa.go.jp/WEEK0010.aspx?docID={doc_id}"
+                            if read_edinet_xbrl and idx < int(max_xbrl_reads):
+                                facts = facts_from_edinet_zip(content, doc_id)
+                                xbrl_rows.extend(facts)
+                                doc.update(score_xbrl_facts(facts))
+                                doc["xbrl_source"] = "edinet_api_xbrl"
+                    except Exception as e:
+                        st.warning(f"EDINET書類 {doc_id or doc_url} の本文/XBRL取得に失敗しました。時間をおいて再実行してください。詳細: {str(e)[:120]}")
+                    progress.progress((idx + 1) / max(1, min(len(edinet_docs), max(int(max_text_reads), int(max_xbrl_reads)))), text="EDINET本文/XBRLを解析中...")
+                    time.sleep(0.2)
+                progress.empty()
+            diagnostics["EDINET本文取得件数"] = edinet_text_count
+            diagnostics["XBRL facts取得件数"] = len(xbrl_rows)
 
-        scores, evidences = score_disclosures(
-            disclosures,
-            read_pdf=read_pdf,
-            max_pdf_reads=int(max_pdf_reads),
-            pdf_pages=int(pdf_pages),
-            include_broad_candidates=include_broad_candidates,
-        )
+            scores, evidences = score_disclosures(disclosures, read_pdf=read_pdf, max_pdf_reads=int(max_pdf_reads), pdf_pages=int(pdf_pages), include_broad_candidates=include_broad_candidates)
+            if (not scores.empty) or edinet_docs:
+                if scores.empty:
+                    scores = pd.DataFrame(columns=["code", "company_name", "direct_score", "edinet_text_score", "xbrl_employee_score", "org_score", "career_score", "watch_score", "hit_count", "latest_pubdate", "main_evidence", "main_title", "main_url", "sources", "employee_delta", "employee_yoy"])
+                for col in ["xbrl_employee_score", "employee_delta", "employee_yoy"]:
+                    if col not in scores.columns:
+                        scores[col] = 0.0
+                extra_xbrl_rows = []
+                for d in edinet_docs:
+                    code = normalize_code(d.get("company_code"))
+                    xscore = float(d.get("xbrl_employee_score") or 0)
+                    if code and xscore > 0:
+                        mask = scores["code"].astype(str).map(normalize_code) == code
+                        if mask.any():
+                            scores.loc[mask, "xbrl_employee_score"] = scores.loc[mask, "xbrl_employee_score"].clip(lower=xscore)
+                            scores.loc[mask, "employee_delta"] = d.get("employee_delta", 0)
+                            scores.loc[mask, "employee_yoy"] = d.get("employee_yoy", 0)
+                        else:
+                            extra_xbrl_rows.append({
+                                "code": code,
+                                "company_name": d.get("company_name") or "",
+                                "direct_score": 0.0,
+                                "edinet_text_score": 0.0,
+                                "xbrl_employee_score": min(xscore, 18.0),
+                                "org_score": 0.0,
+                                "career_score": 0.0,
+                                "watch_score": 0.0,
+                                "hit_count": 1,
+                                "latest_pubdate": d.get("pubdate") or "",
+                                "main_evidence": "EDINET XBRLで従業員数の増加を検出（本文シグナルなしのため単独A判定にはしません）",
+                                "main_title": d.get("title") or "EDINET XBRL",
+                                "main_url": d.get("document_url") or "",
+                                "sources": d.get("xbrl_source") or "irbank_mcp_xbrl",
+                                "employee_delta": d.get("employee_delta", 0),
+                                "employee_yoy": d.get("employee_yoy", 0),
+                            })
+                if extra_xbrl_rows:
+                    scores = pd.concat([scores, pd.DataFrame(extra_xbrl_rows)], ignore_index=True)
+                scores["caution_flags"] = scores["main_evidence"].astype(str).map(has_caution)
+                scores["score"] = scores[["direct_score", "edinet_text_score", "xbrl_employee_score", "org_score", "career_score", "watch_score"]].fillna(0).sum(axis=1)
+                scores["rank"] = scores["score"].map(rank_from_score)
+            diagnostics["スコア対象件数"] = len(scores)
+            st.session_state.update({"scores": scores, "evidences": evidences, "last_disclosures": pd.DataFrame(disclosures), "xbrl_facts": pd.DataFrame(xbrl_rows), "diagnostics": diagnostics})
+        except Exception as e:
+            st.error(f"取得処理でエラーが起きました。設定や通信状況を確認して、少し時間をおいて再実行してください。詳細: {e}")
 
-        if use_jquants_master:
-            if not jquants_api_key:
-                st.warning("JQUANTS_API_KEY が Streamlit Secrets に未設定です。J-Quants補正はスキップしました。")
-            else:
-                try:
-                    with st.spinner("J-Quants銘柄マスタを取得中..."):
-                        master = fetch_jquants_master(jquants_api_key, date_str=jquants_date.strip())
-                    if not master.empty and not scores.empty and "company_code" in master.columns:
-                        name_map = master.drop_duplicates("company_code").set_index("company_code")
-                        if "jquants_company_name" in name_map.columns:
-                            scores["company_name"] = scores.apply(
-                                lambda r: r["company_name"]
-                                or name_map["jquants_company_name"].get(normalize_code(r["code"]), ""),
-                                axis=1,
-                            )
-                    st.success(f"J-Quants銘柄マスタ: {len(master)}件取得")
-                except Exception as e:
-                    st.error(f"J-Quants銘柄マスタの取得に失敗しました: {e}")
+        if use_jquants_master and jquants_api_key and not st.session_state.get("scores", pd.DataFrame()).empty:
+            try:
+                master = fetch_jquants_master(jquants_api_key, date_str=jquants_date.strip())
+                scores = st.session_state["scores"]
+                if not master.empty and "company_code" in master.columns and "jquants_company_name" in master.columns:
+                    name_map = master.drop_duplicates("company_code").set_index("company_code")["jquants_company_name"].to_dict()
+                    scores["company_name"] = scores.apply(lambda r: r["company_name"] or name_map.get(normalize_code(r["code"]), ""), axis=1)
+                    st.session_state["scores"] = scores
+            except Exception as e:
+                st.warning(f"J-Quants銘柄名補正に失敗しました。詳細: {e}")
 
-        st.session_state["scores"] = scores
-        st.session_state["evidences"] = evidences
-
-    st.subheader("B. 任意：公式採用ページを確認")
-    st.caption("1行に `証券コード,URL` の形で貼ります。例: `1234,https://example.com/recruit/`")
-    career_text = st.text_area("公式採用ページURL", height=120, placeholder="1234,https://example.com/recruit/jobs/\n5678,https://example.co.jp/careers/")
-    if st.button("採用ページを確認してスコアに加える", use_container_width=True):
-        pairs = parse_career_urls(career_text)
-        results = []
-        if not pairs:
-            st.warning("採用ページURLが読み取れませんでした。`証券コード,URL` の形で入力してください。")
-        else:
-            progress = st.progress(0, text="採用ページを確認中...")
-            for idx, (code, url) in enumerate(pairs):
+    if use_career:
+        st.subheader("公式採用ページ")
+        career_text = st.text_area("公式採用ページURL（1行に 証券コード,URL）", height=100)
+        if st.button("採用ページを確認してスコアに加える", use_container_width=True):
+            pairs = parse_career_urls(career_text)
+            results = []
+            for code, url in pairs[:50]:
                 try:
                     results.append(crawl_career_page(code, url))
                 except Exception as e:
                     results.append({"code": code, "career_url": url, "career_sales_job_count": 0, "career_score": 0.0, "career_titles": f"取得失敗: {e}"})
-                progress.progress((idx + 1) / len(pairs), text="採用ページを確認中...")
                 time.sleep(0.2)
-            progress.empty()
-            career_df = pd.DataFrame(results)
-            base_scores = st.session_state.get("scores", pd.DataFrame())
-            st.session_state["scores"] = add_career_scores(base_scores, career_df)
-            st.session_state["career_results"] = career_df
-            st.success(f"採用ページ: {len(career_df)}社を確認しました")
+            st.session_state["career_results"] = pd.DataFrame(results)
+            st.session_state["scores"] = add_career_scores(st.session_state.get("scores", pd.DataFrame()), st.session_state["career_results"])
 
     scores = st.session_state.get("scores", pd.DataFrame())
     evidences = st.session_state.get("evidences", pd.DataFrame())
-    career_results = st.session_state.get("career_results", pd.DataFrame())
+    diagnostics = st.session_state.get("diagnostics", diagnostics)
+    st.subheader("取得診断")
+    st.json(diagnostics)
 
     previous = pd.DataFrame()
     if uploaded_prev is not None:
         try:
             previous = pd.read_csv(uploaded_prev)
         except Exception as e:
-            st.error(f"前回CSVの読み込みに失敗しました: {e}")
-
-    last_disclosures = st.session_state.get("last_disclosures", pd.DataFrame())
-    if scores.empty and isinstance(last_disclosures, pd.DataFrame) and not last_disclosures.empty:
-        st.warning("開示データは取得できていますが、現在の条件では営業拡大スコア対象がありません。PDF本文をONにするか、左メニューの『広めに候補を出す』をONにしてください。")
-        with st.expander("取得できた開示一覧を確認する", expanded=True):
-            cols = [c for c in ["pubdate", "company_code", "company_name", "title", "document_url"] if c in last_disclosures.columns]
-            st.dataframe(last_disclosures[cols].head(200), use_container_width=True, height=360)
+            st.error(f"前回CSVの読み込みに失敗しました。CSV形式を確認してください。詳細: {e}")
 
     if not scores.empty:
         view_scores = compare_previous(scores, previous) if not previous.empty else scores.copy()
-        rank_filter = st.multiselect("表示ランク", options=["A", "B", "C", "D"], default=["A", "B", "C", "D"])
-        if rank_filter:
-            view_scores = view_scores[view_scores["rank"].isin(rank_filter)]
-
-        st.subheader("C. スコア一覧")
-        summary_cols = [
-            "rank",
-            "score",
-            "code",
-            "company_name",
-            "direct_score",
-            "nlp_score",
-            "org_score",
-            "watch_score",
-            "career_score",
-            "hit_count",
-            "latest_pubdate",
-            "main_title",
-            "main_evidence",
-            "main_url",
-        ]
-        if "score_delta" in view_scores.columns:
-            summary_cols.insert(2, "score_delta")
-        existing_cols = [c for c in summary_cols if c in view_scores.columns]
-        st.dataframe(view_scores[existing_cols], use_container_width=True, height=520)
-
-        col_a, col_b = st.columns(2)
-        with col_a:
-            st.download_button(
-                "スコアCSVを保存",
-                data=csv_download_bytes(view_scores),
-                file_name=f"salesman_fueruzo_scores_{now_jst():%Y%m%d_%H%M}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-        with col_b:
-            if not evidences.empty:
-                st.download_button(
-                    "根拠CSVを保存",
-                    data=csv_download_bytes(evidences),
-                    file_name=f"salesman_fueruzo_evidences_{now_jst():%Y%m%d_%H%M}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
-
+        display_cols = ["score", "rank", "code", "company_name", "direct_score", "edinet_text_score", "xbrl_employee_score", "org_score", "career_score", "watch_score", "main_evidence", "evidence_source", "evidence_date", "evidence_document_type", "evidence_url", "employee_yoy", "employee_delta", "caution_flags"]
+        rename_map = {"latest_pubdate": "evidence_date", "main_title": "evidence_document_type", "main_url": "evidence_url", "sources": "evidence_source"}
+        view_scores = view_scores.rename(columns=rename_map)
+        for c in display_cols:
+            if c not in view_scores.columns:
+                view_scores[c] = "" if c.startswith("evidence") or c in {"code", "company_name", "rank", "main_evidence"} else 0
+        st.dataframe(view_scores[display_cols], use_container_width=True, height=520)
+        st.download_button("スコアCSVを保存", data=csv_download_bytes(view_scores[display_cols]), file_name=f"salesman_fueruzo_scores_{now_jst():%Y%m%d_%H%M}.csv", mime="text/csv", use_container_width=True)
     else:
-        st.info("まだスコアがありません。まず「取得して判定する」を押してください。表示だけ確認したい場合は「サンプルで表示確認」を押してください。")
+        st.info("まだスコアがありません。まず「取得して判定する」を押してください。")
 
     if not evidences.empty:
-        st.subheader("D. 根拠一覧")
-        st.dataframe(evidences, use_container_width=True, height=360)
-
-    if not career_results.empty:
-        st.subheader("E. 採用ページ確認結果")
-        st.dataframe(career_results, use_container_width=True, height=240)
+        st.subheader("根拠一覧")
+        st.dataframe(evidences, use_container_width=True, height=320)
+        st.download_button("根拠CSVを保存", data=csv_download_bytes(evidences), file_name=f"salesman_fueruzo_evidences_{now_jst():%Y%m%d_%H%M}.csv", mime="text/csv", use_container_width=True)
+    xbrl_facts = st.session_state.get("xbrl_facts", pd.DataFrame())
+    if not xbrl_facts.empty:
+        st.subheader("EDINET XBRL facts")
+        st.dataframe(xbrl_facts, use_container_width=True, height=260)
 
     with st.expander("Secrets設定チェック", expanded=False):
         st.write({
+            "IRBANK_MCP_URL": "設定済み" if bool(irbank_config.url) else "未設定",
+            "IRBANK_MCP_AUTH_TYPE": irbank_config.auth_type or "none",
+            "IRBANK_MCP_TOKEN": "設定済み" if bool(irbank_config.token) else "未設定",
+            "IRBANK_MCP_TRANSPORT": irbank_config.transport or "http",
+            "IRBANK_TOOL_DISCLOSURES": selected_tool_disclosures or "未設定",
+            "IRBANK_TOOL_EDINET_DOCS": selected_tool_edinet_docs or "未設定",
+            "IRBANK_TOOL_EDINET_TEXT": selected_tool_edinet_text or "未設定",
+            "IRBANK_TOOL_EDINET_XBRL": selected_tool_edinet_xbrl or "未設定",
             "EDINET_API_KEY": "設定済み" if bool(edinet_api_key) else "未設定",
             "JQUANTS_API_KEY": "設定済み" if bool(jquants_api_key) else "未設定",
-            "CRAWL_USER_AGENT": get_secret("CRAWL_USER_AGENT", USER_AGENT),
         })
 
 
